@@ -174,7 +174,7 @@ func TestRecoveryTerminalStatesNeverStartTorrent(t *testing.T) {
 			s := &fakeStore{active: []jobs.Job{{ID: uuid.NewString(), InfoHash: "0123456789012345678901234567890123456789", Magnet: testMagnet, Status: status, Stage: status}}}
 			q := configured(t, s)
 			// nil clients deliberately panic if recovery attempts network work.
-			q.run(q.tasks[0], nil, nil, "", nil, nil)
+			q.run(context.Background(), q.tasks[0], nil, nil, "", nil, nil)
 			if len(s.finished) != 1 || s.finished[0].Status != status {
 				t.Fatal("terminal recovery replayed work")
 			}
@@ -531,7 +531,7 @@ func TestRunEarlyFailuresHaveActionableSanitizedReasons(t *testing.T) {
 			task := q.tasks[0]
 			tc.prepare(t, q, task)
 			// No torrent client: these failures must occur before any network work.
-			q.run(task, nil, nil, "", nil, nil)
+			q.run(context.Background(), task, nil, nil, "", nil, nil)
 			got := events()
 			assertQueueEvent(t, got, "job_started", task.job.ID)
 			failed := assertQueueEvent(t, got, "failed", task.job.ID)
@@ -553,7 +553,7 @@ func TestRecoveryAndPersistenceFailuresLogSafeContext(t *testing.T) {
 	id := uuid.NewString()
 	s := &fakeStore{active: []jobs.Job{{ID: id, InfoHash: "0123456789012345678901234567890123456789", Magnet: testMagnet, Name: "private-name", UserID: "secret@example.invalid", Status: StatusUploading, Stage: StatusUploading}}, errorFinish: errors.New("remote token=private-token path=/private-name secret@example.invalid")}
 	q := configured(t, s)
-	q.run(q.tasks[0], nil, nil, "", nil, nil)
+	q.run(context.Background(), q.tasks[0], nil, nil, "", nil, nil)
 	got := events()
 	recovered := assertQueueEvent(t, got, "recovered", id)
 	if recovered["reason"] != "interrupted_upload_not_replayed" {

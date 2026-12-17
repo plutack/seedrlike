@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"golang.org/x/crypto/bcrypt"
+	"go.laravel.com/hash"
 )
 
 var jwtKey = []byte(getEnv("JWT_SECRET", "your_secret_key"))
@@ -31,13 +31,11 @@ func IsAdmin(username string) bool {
 }
 
 func HashPassword(password string) (string, error) {
-	bytes, err := bcrypt.GenerateFromPassword([]byte(password), 14)
-	return string(bytes), err
+	return (hash.Hasher{Rounds: 14}).Make(password)
 }
 
-func CheckPasswordHash(password, hash string) bool {
-	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
-	return err == nil
+func CheckPasswordHash(password, hashed string) bool {
+	return hash.Check(password, hashed)
 }
 
 const (

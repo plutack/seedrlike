@@ -26,6 +26,7 @@ type TorrentUpdate struct {
 	TotalSize      int64   `json:"total_size"`
 	BytesCompleted int64   `json:"bytes_completed"`
 	UserID         *string `json:"-"`
+	CanCancel      bool    `json:"can_cancel,omitempty"`
 }
 
 type RefreshUpdate struct {

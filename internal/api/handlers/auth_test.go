@@ -63,7 +63,7 @@ func TestAuthSuccessSupportsNativeAndHTMX(t *testing.T) {
 			r.Header.Set("HX-Request", "true")
 		}
 		w := httptest.NewRecorder()
-		authSuccess(w, r)
+		authSuccess(w, r, http.StatusOK, "user")
 		if hx {
 			if w.Code != http.StatusOK || w.Header().Get("HX-Refresh") != "true" {
 				t.Fatal("HTMX refresh absent")

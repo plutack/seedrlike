@@ -2,3 +2,6 @@
 tmp/
 .cache/
 data/
+frontend/node_modules/
+.impeccable/review/
+.taste-skill/

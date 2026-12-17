@@ -2,44 +2,22 @@ package handlers
 
 import (
 	"database/sql"
-	"encoding/json"
 	"net/http"
-	"os"
 
-	_ "github.com/go-sql-driver/mysql"
+	"go.laravel.com/web"
 )
 
-func GetHealth(w http.ResponseWriter, r *http.Request) {
-	// Check database connection
-	dbStatus := "active"
-	conn, err := sql.Open("mysql", os.Getenv("GOOSE_DBSTRING"))
-	if err != nil {
-		dbStatus = "inactive"
-	} else {
-		defer conn.Close()
-		if err = conn.Ping(); err != nil {
-			dbStatus = "inactive"
+// Health checks the same pool used by the worker and HTTP handlers.
+func Health(pool *sql.DB) web.Handler {
+	return func(r *web.Request) *web.Response {
+		if err := pool.PingContext(r); err != nil {
+			return web.JSON(healthStatus{Status: "error", Database: "inactive"}).WithStatus(http.StatusInternalServerError)
 		}
+		return web.JSON(healthStatus{Status: "ok", Database: "active"})
 	}
+}
 
-	// Determine HTTP status
-	statusCode := http.StatusOK
-	if dbStatus == "inactive" {
-		statusCode = http.StatusInternalServerError
-	}
-
-	// Prepare JSON response
-	response := map[string]string{
-		"status":   "ok",
-		"database": dbStatus,
-	}
-
-	// If database is inactive, update status
-	if dbStatus == "inactive" {
-		response["status"] = "error"
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(response)
+type healthStatus struct {
+	Status   string `json:"status"`
+	Database string `json:"database"`
 }

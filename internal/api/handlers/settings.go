@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
@@ -16,7 +17,15 @@ import (
 	"github.com/plutack/seedrlike/views/layouts"
 )
 
-type SettingsHandler struct{ service *notifications.Service }
+type notificationSettings interface {
+	Settings(context.Context, string) (notifications.Settings, error)
+	Save(context.Context, string, string, bool, bool) error
+	RequestVerification(context.Context, string) error
+	Verify(context.Context, string, string) error
+	Test(context.Context, string) error
+}
+
+type SettingsHandler struct{ service notificationSettings }
 
 func NewSettingsHandler(db *sql.DB) *SettingsHandler {
 	return &SettingsHandler{service: notifications.New(db)}
@@ -27,7 +36,7 @@ func settingsOwner(w http.ResponseWriter, r *http.Request) string {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	id, _ := r.Context().Value(UserIDKey).(string)
 	if id == "" {
-		http.Error(w, "Sign in to manage your notification settings.", http.StatusUnauthorized)
+		sendError(w, r, "Sign in to manage your notification settings.", http.StatusUnauthorized)
 	}
 	return id
 }
@@ -38,7 +47,7 @@ func settingsMethod(w http.ResponseWriter, r *http.Request, methods ...string) b
 		}
 	}
 	w.Header().Set("Allow", strings.Join(methods, ", "))
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	sendError(w, r, "Method not allowed", http.StatusMethodNotAllowed)
 	return false
 }
 func settingsCSRF(w http.ResponseWriter, r *http.Request) (string, error) {
@@ -60,32 +69,54 @@ func validCSRF(token string) bool {
 }
 func settingsPost(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-		http.Error(w, "Invalid request origin", http.StatusForbidden)
+		sendError(w, r, "Invalid request origin", http.StatusForbidden)
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		sendError(w, r, "Invalid form data", http.StatusBadRequest)
 		return false
 	}
 	c, err := r.Cookie("seedrlike_settings_csrf")
 	token := r.PostForm.Get("csrf")
 	if err != nil || !validCSRF(token) || subtle.ConstantTimeCompare([]byte(c.Value), []byte(token)) != 1 {
-		http.Error(w, "Your form expired. Reload settings and try again.", http.StatusForbidden)
+		sendError(w, r, "Your form expired. Reload settings and try again.", http.StatusForbidden)
 		return false
 	}
 	return true
 }
+
+type settingsResponse struct {
+	Email     string `json:"email"`
+	Verified  bool   `json:"verified"`
+	Completed bool   `json:"completed"`
+	Failed    bool   `json:"failed"`
+	CSRF      string `json:"csrf"`
+	Message   string `json:"message"`
+}
+
+type settingsVerificationResponse struct {
+	CSRF string `json:"csrf"`
+}
+
 func (h *SettingsHandler) render(w http.ResponseWriter, r *http.Request, id, message string, isError bool, status int) {
+	if isError && WantsJSON(r) {
+		sendResponse(w, status, errorResponse{message})
+		return
+	}
 	s, err := h.service.Settings(r.Context(), id)
 	if err != nil {
 		slog.Error("Notification settings unavailable", "operation", "load_notification_settings", "reason", "database_query_failed", "error_type", fmt.Sprintf("%T", err))
-		http.Error(w, "Unable to load notification settings", http.StatusInternalServerError)
+		sendError(w, r, "Unable to load notification settings", http.StatusInternalServerError)
 		return
 	}
 	csrf, err := settingsCSRF(w, r)
 	if err != nil {
-		http.Error(w, "Unable to secure form", http.StatusInternalServerError)
+		sendError(w, r, "Unable to secure form", http.StatusInternalServerError)
+		return
+	}
+	if WantsJSON(r) {
+		sendResponse(w, status, settingsResponse{Email: s.Email, Verified: s.Verified, Completed: s.Completed, Failed: s.Failed, CSRF: csrf, Message: message})
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -95,6 +126,7 @@ func (h *SettingsHandler) render(w http.ResponseWriter, r *http.Request, id, mes
 	}
 }
 func (h *SettingsHandler) Settings(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	if !settingsMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -105,6 +137,7 @@ func (h *SettingsHandler) Settings(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, id, "", false, http.StatusOK)
 }
 func (h *SettingsHandler) Save(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	if !settingsMethod(w, r, http.MethodPost) {
 		return
 	}
@@ -137,6 +170,7 @@ func (h *SettingsHandler) Save(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, id, message, false, http.StatusOK)
 }
 func (h *SettingsHandler) Verify(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	if !settingsMethod(w, r, http.MethodGet, http.MethodPost) {
 		return
 	}
@@ -148,12 +182,16 @@ func (h *SettingsHandler) Verify(w http.ResponseWriter, r *http.Request) {
 		// Deliberately no service call or token consumption: email scanners cannot verify.
 		token := r.URL.Query().Get("token")
 		if len(token) > 128 || token == "" {
-			http.Error(w, "Missing or invalid verification token", http.StatusBadRequest)
+			sendError(w, r, "Missing or invalid verification token", http.StatusBadRequest)
 			return
 		}
 		csrf, err := settingsCSRF(w, r)
 		if err != nil {
-			http.Error(w, "Unable to secure form", http.StatusInternalServerError)
+			sendError(w, r, "Unable to secure form", http.StatusInternalServerError)
+			return
+		}
+		if WantsJSON(r) {
+			sendResponse(w, http.StatusOK, settingsVerificationResponse{CSRF: csrf})
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -177,6 +215,7 @@ func (h *SettingsHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, id, "Email verified.", false, http.StatusOK)
 }
 func (h *SettingsHandler) Test(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	if !settingsMethod(w, r, http.MethodPost) {
 		return
 	}

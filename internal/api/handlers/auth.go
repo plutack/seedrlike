@@ -15,19 +15,48 @@ import (
 	"github.com/plutack/seedrlike/views/layouts"
 )
 
-type AuthHandler struct {
-	queries *database.Queries
+type Accounts interface {
+	GetUserByUsername(context.Context, string) (database.User, error)
+	CreateUser(context.Context, database.CreateUserParams) error
 }
 
-func NewAuthHandler(q *database.Queries) *AuthHandler {
+type AuthHandler struct {
+	queries Accounts
+}
+
+func NewAuthHandler(q Accounts) *AuthHandler {
 	return &AuthHandler{
 		queries: q,
 	}
 }
 
+type authResponse struct {
+	Authenticated bool   `json:"authenticated"`
+	IsAdmin       bool   `json:"isAdmin"`
+	Username      string `json:"username,omitempty"`
+}
+
+func requestAuth(r *http.Request) authResponse {
+	id, _ := r.Context().Value(UserIDKey).(string)
+	admin, _ := r.Context().Value(AdminKey).(bool)
+	return authResponse{Authenticated: id != "", IsAdmin: id != "" && admin}
+}
+
+func authFailure(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if WantsJSON(r) {
+		sendResponse(w, status, errorResponse{message})
+		return
+	}
+	components.AuthError(message).Render(r.Context(), w)
+}
+
 func (a *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
+	if WantsJSON(r) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		sendError(w, r, "Invalid form data", http.StatusBadRequest)
 		return
 	}
 
@@ -35,24 +64,24 @@ func (a *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 
 	if username == "" || password == "" {
-		components.AuthError("Username and password required").Render(r.Context(), w)
+		authFailure(w, r, http.StatusBadRequest, "Username and password required")
 		return
 	}
 
 	// Check if user exists
 	_, err := a.queries.GetUserByUsername(r.Context(), username)
 	if err == nil {
-		components.AuthError("User already exists").Render(r.Context(), w)
+		authFailure(w, r, http.StatusConflict, "User already exists")
 		return
 	} else if err != sql.ErrNoRows {
 		slog.Error("Registration lookup failed", "operation", "register_user", "reason", "database_query_failed", "error_type", fmt.Sprintf("%T", err))
-		components.AuthError("Internal server error").Render(r.Context(), w)
+		authFailure(w, r, http.StatusInternalServerError, "Internal server error")
 		return
 	}
 
 	hashedPassword, err := auth.HashPassword(password)
 	if err != nil {
-		components.AuthError("Error creating user").Render(r.Context(), w)
+		authFailure(w, r, http.StatusInternalServerError, "Error creating user")
 		return
 	}
 
@@ -64,22 +93,26 @@ func (a *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		components.AuthError("Error creating user").Render(r.Context(), w)
+		authFailure(w, r, http.StatusInternalServerError, "Error creating user")
 		return
 	}
 
 	// Registration starts a normal browser session; remember-me is login-only.
 	if err := setAuthCookie(w, r, userID, false); err != nil {
-		components.AuthError("Error logging in").Render(r.Context(), w)
+		authFailure(w, r, http.StatusInternalServerError, "Error logging in")
 		return
 	}
 
-	authSuccess(w, r)
+	authSuccess(w, r, http.StatusCreated, username)
 }
 
 func (a *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
+	if WantsJSON(r) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if err := r.ParseForm(); err != nil {
-		components.AuthError("Invalid form data").Render(r.Context(), w)
+		authFailure(w, r, http.StatusBadRequest, "Invalid form data")
 		return
 	}
 
@@ -89,25 +122,25 @@ func (a *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	user, err := a.queries.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			components.AuthError("Invalid credentials").Render(r.Context(), w)
+			authFailure(w, r, http.StatusUnauthorized, "Invalid credentials")
 		} else {
 			slog.Error("Login lookup failed", "operation", "login_user", "reason", "database_query_failed", "error_type", fmt.Sprintf("%T", err))
-			components.AuthError("Internal server error").Render(r.Context(), w)
+			authFailure(w, r, http.StatusInternalServerError, "Internal server error")
 		}
 		return
 	}
 
 	if !auth.CheckPasswordHash(password, user.PasswordHash) {
-		components.AuthError("Invalid credentials").Render(r.Context(), w)
+		authFailure(w, r, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
 	if err := setAuthCookie(w, r, user.ID, r.FormValue("remember_me") == "on"); err != nil {
-		components.AuthError("Error logging in").Render(r.Context(), w)
+		authFailure(w, r, http.StatusInternalServerError, "Error logging in")
 		return
 	}
 
-	authSuccess(w, r)
+	authSuccess(w, r, http.StatusOK, user.Username)
 }
 
 // setAuthCookie keeps cookie persistence and the signed token lifetime together.
@@ -138,7 +171,11 @@ func setAuthCookie(w http.ResponseWriter, r *http.Request, userID string, rememb
 	return nil
 }
 
-func authSuccess(w http.ResponseWriter, r *http.Request) {
+func authSuccess(w http.ResponseWriter, r *http.Request, status int, username string) {
+	if WantsJSON(r) {
+		sendResponse(w, status, authResponse{Authenticated: true, IsAdmin: auth.IsAdmin(username), Username: username})
+		return
+	}
 	if r.Header.Get("HX-Request") == "true" {
 		w.Header().Set("HX-Refresh", "true")
 		w.WriteHeader(http.StatusOK)
@@ -148,6 +185,10 @@ func authSuccess(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
+	if WantsJSON(r) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",
 		Value:    "",
@@ -159,11 +200,21 @@ func (a *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 	})
 
+	if WantsJSON(r) {
+		sendResponse(w, http.StatusOK, authResponse{})
+		return
+	}
 	w.Header().Set("HX-Redirect", "/")
 	w.WriteHeader(http.StatusOK)
 }
 
 func (a *AuthHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
+	if WantsJSON(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		sendResponse(w, http.StatusOK, requestAuth(r))
+		return
+	}
 	if r.Header.Get("HX-Request") == "true" {
 		components.AuthModal(true).Render(r.Context(), w)
 		return
@@ -172,6 +223,12 @@ func (a *AuthHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AuthHandler) RegisterPage(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
+	if WantsJSON(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		sendResponse(w, http.StatusOK, requestAuth(r))
+		return
+	}
 	if r.Header.Get("HX-Request") == "true" {
 		components.AuthModal(false).Render(r.Context(), w)
 		return
@@ -192,7 +249,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			http.Error(w, "Bad Request", http.StatusBadRequest)
+			sendError(w, r, "Bad Request", http.StatusBadRequest)
 			return
 		}
 

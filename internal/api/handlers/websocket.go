@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bufio"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 
 	"github.com/gorilla/websocket"
@@ -12,13 +14,19 @@ import (
 // Gorilla's default origin check permits only same-host browser connections.
 var upgrader = websocket.Upgrader{}
 
+// Gorilla expects a direct Hijacker; Laravel exposes it through Unwrap.
+type upgradeWriter struct{ http.ResponseWriter }
+
+func (w upgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
 func UpgradeRequest(wm *ws.WebsocketManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Upgrade HTTP request to WebSocket connection
-		conn, err := upgrader.Upgrade(w, r, nil)
+		conn, err := upgrader.Upgrade(upgradeWriter{w}, r, nil)
 		if err != nil {
 			slog.Error("WebSocket upgrade failed", "operation", "websocket_upgrade", "reason", "upgrade_failed", "error_type", fmt.Sprintf("%T", err))
-			http.Error(w, "Could not open WebSocket connection", http.StatusInternalServerError)
 			return
 		}
 

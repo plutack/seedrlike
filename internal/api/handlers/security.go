@@ -23,7 +23,8 @@ func SameOriginMiddleware(next http.Handler) http.Handler {
 		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
 			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 				slog.Warn("request_origin_rejected", "reason", "fetch_site_cross_site")
-				http.Error(w, "Cross-site request rejected", 403)
+				varyAccept(w)
+				sendError(w, r, "Cross-site request rejected", http.StatusForbidden)
 				return
 			}
 			if origin := r.Header.Get("Origin"); origin != "" {
@@ -47,7 +48,8 @@ func SameOriginMiddleware(next http.Handler) http.Handler {
 							"origin", origin,
 							"app_base_url", os.Getenv("APP_BASE_URL"),
 							"host", r.Host)
-						http.Error(w, "Cross-site request rejected", 403)
+						varyAccept(w)
+						sendError(w, r, "Cross-site request rejected", http.StatusForbidden)
 						return
 					}
 				}

@@ -65,6 +65,7 @@ type jobStore interface {
 type DownloadTask struct {
 	job           jobs.Job
 	running       bool
+	dispatched    bool
 	reserved      bool
 	completed     int64
 	speed         float64
@@ -96,7 +97,7 @@ type DownloadQueue struct {
 	store          jobStore
 	dataDir        string
 	notify         func(context.Context, string, string, string) error
-	processing     bool
+	wakeDispatch   chan struct{}
 }
 
 func maxActiveBytesFromEnv() int64 {
@@ -107,7 +108,9 @@ func maxActiveBytesFromEnv() int64 {
 	return gb * bytesPerGB
 }
 
-func New() *DownloadQueue { return &DownloadQueue{maxActiveBytes: maxActiveBytesFromEnv()} }
+func New() *DownloadQueue {
+	return &DownloadQueue{maxActiveBytes: maxActiveBytesFromEnv(), wakeDispatch: make(chan struct{}, 1)}
+}
 
 // Configure must succeed before Add or ProcessTasks. Existing payloads are kept.
 func (q *DownloadQueue) Configure(store *jobs.Store, dataDir string, notify func(context.Context, string, string, string) error) error {
@@ -120,7 +123,7 @@ func (q *DownloadQueue) Configure(store *jobs.Store, dataDir string, notify func
 func (q *DownloadQueue) configure(store jobStore, dataDir string, notify func(context.Context, string, string, string) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.store != nil || q.processing {
+	if q.store != nil {
 		return errors.New("queue already configured")
 	}
 	if store == nil || dataDir == "" {
@@ -268,6 +271,10 @@ func (q *DownloadQueue) Add(r DownloadRequest) error {
 		return fmt.Errorf("persist job: %w", err)
 	}
 	q.tasks = append(q.tasks, &DownloadTask{job: j})
+	select {
+	case q.wakeDispatch <- struct{}{}:
+	default:
+	}
 	logJob(slog.LevelInfo, "accepted", j, "submission_persisted", nil)
 	return nil
 }
@@ -319,30 +326,6 @@ func (q *DownloadQueue) Snapshot() QueueSnapshot {
 	return s
 }
 
-func ProcessTasks(c *torrent.Client, q *DownloadQueue, u *api.Api, root string, db *database.Queries, wm *ws.WebsocketManager) {
-	q.mu.Lock()
-	if q.store == nil || q.processing {
-		q.mu.Unlock()
-		slog.Error("queue_processor_failed", "reason", "queue_unconfigured_or_already_processing")
-		return
-	}
-	q.processing = true
-	q.mu.Unlock()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		q.mu.Lock()
-		for _, t := range q.tasks {
-			if !t.running {
-				t.running = true
-				go q.run(t, c, u, root, db, wm)
-			}
-		}
-		q.mu.Unlock()
-		<-ticker.C
-	}
-}
-
 func (q *DownloadQueue) current(t *DownloadTask) jobs.Job {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -371,22 +354,33 @@ func (q *DownloadQueue) saveStage(t *DownloadTask, status string) error {
 	return nil
 }
 
-func (q *DownloadQueue) run(task *DownloadTask, c *torrent.Client, u *api.Api, remoteRoot string, db *database.Queries, wm *ws.WebsocketManager) {
+func (q *DownloadQueue) run(ctx context.Context, task *DownloadTask, c *torrent.Client, u *api.Api, remoteRoot string, db *database.Queries, wm *ws.WebsocketManager) (runErr error) {
 	j := q.current(task)
 	logJob(slog.LevelInfo, "job_started", j, "worker_started", nil)
 	if terminal(j.Status) {
-		q.finish(task, j.Status, wm)
-		return
+		return q.finish(task, j.Status, wm)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	q.emit(task, wm)
 	status := StatusFailed
 	reason := "job_directory_invalid"
 	defer func() {
+		if p := recover(); p != nil {
+			status, reason = StatusFailed, "worker_panicked"
+			defer panic(p)
+		}
 		if q.current(task).Status == StatusStopped {
 			status = StatusStopped
 			reason = "stop_requested"
 		}
-		q.finishWithReason(task, status, wm, reason)
+		if ctx.Err() != nil && status != StatusStopped && status != StatusTaskCompleted && q.current(task).Stage != StatusUploading && reason != "worker_panicked" {
+			q.releaseReservation(task)
+			runErr = ctx.Err()
+			return
+		}
+		runErr = q.finishWithReason(task, status, wm, reason)
 	}()
 	jobDir, err := q.jobPath(j.ID)
 	if err != nil {
@@ -445,6 +439,8 @@ infoWait:
 		select {
 		case <-t.GotInfo():
 			break infoWait
+		case <-ctx.Done():
+			return
 		case <-infoTimeout.C:
 			reason = "metadata_timeout"
 			return
@@ -565,14 +561,14 @@ infoWait:
 			logJob(slog.LevelInfo, "capacity_wait", q.current(task), "waiting_for_capacity", nil)
 			waitLogged = true
 		}
-		<-poll.C
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+		}
 	}
 	reason = "downloading_stage_persist_failed"
 	if err = q.saveStage(task, StatusDownloading); err != nil {
-		return
-	}
-	reason = "torrent_metadata_cleanup_failed"
-	if err = removeTorrentMetadata(jobDir); err != nil {
 		return
 	}
 	for _, f := range chosen {
@@ -601,7 +597,11 @@ infoWait:
 		}
 		previous = completed
 		sampled = now
-		<-poll.C
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+		}
 	}
 	// Drop before closing storage or staging: no writer can mutate upload payloads.
 	t.Drop()
@@ -630,6 +630,9 @@ infoWait:
 			return
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	// Persist before the FIRST remote action, including folder creation. A crash
 	// after this point has ambiguous remote effects and will not be retried.
 	reason = "uploading_stage_persist_failed"
@@ -657,6 +660,7 @@ infoWait:
 	}
 	status = StatusTaskCompleted
 	reason = "upload_completed"
+	return
 }
 
 func (q *DownloadQueue) emit(t *DownloadTask, wm *ws.WebsocketManager) {
@@ -672,14 +676,14 @@ func (q *DownloadQueue) emit(t *DownloadTask, wm *ws.WebsocketManager) {
 		owner := j.UserID
 		user = &owner
 	}
-	wm.SendProgress(ws.TorrentUpdate{Type: "torrent update", ID: j.ID, Name: j.Name, Status: j.Status, Progress: returnPercentageCompleted(done, j.Size), Speed: formatSpeed(speed), ETA: etaFromRate(done, j.Size, speed), TotalSize: j.Size, BytesCompleted: done, UserID: user})
+	wm.SendProgress(ws.TorrentUpdate{Type: "torrent update", ID: j.ID, Name: j.Name, Status: j.Status, Progress: returnPercentageCompleted(done, j.Size), Speed: formatSpeed(speed), ETA: etaFromRate(done, j.Size, speed), TotalSize: j.Size, BytesCompleted: done, UserID: user, CanCancel: user != nil && !terminal(j.Status) && j.Stage != StatusZipping && j.Stage != StatusUploading})
 }
 
-func (q *DownloadQueue) finish(t *DownloadTask, status string, wm *ws.WebsocketManager) {
-	q.finishWithReason(t, status, wm, "terminal_state_recovered")
+func (q *DownloadQueue) finish(t *DownloadTask, status string, wm *ws.WebsocketManager) error {
+	return q.finishWithReason(t, status, wm, "terminal_state_recovered")
 }
 
-func (q *DownloadQueue) finishWithReason(t *DownloadTask, status string, wm *ws.WebsocketManager, reason string) {
+func (q *DownloadQueue) finishWithReason(t *DownloadTask, status string, wm *ws.WebsocketManager, reason string) error {
 	q.mu.Lock()
 	if status == StatusFailed {
 		if t.failureReason == "" {
@@ -710,10 +714,9 @@ func (q *DownloadQueue) finishWithReason(t *DownloadTask, status string, wm *ws.
 	}
 	cancel()
 	if err != nil {
-		t.running = false
 		q.mu.Unlock()
 		logJob(slog.LevelError, "job_finish_retry", j, "terminal_persist_failed", err)
-		return
+		return err
 	}
 	for i, candidate := range q.tasks {
 		if candidate == t {
@@ -755,6 +758,7 @@ func (q *DownloadQueue) finishWithReason(t *DownloadTask, status string, wm *ws.
 			}
 		}()
 	}
+	return nil
 }
 
 // logJob deliberately allowlists operational fields. Error messages (including
@@ -858,9 +862,8 @@ func stagePaths(jobDir string, paths []string) error {
 	return nil
 }
 
-// Queued uploads retain metadata until downloading starts. After cleanup,
-// recovery discovers metadata from peers using the persisted magnet instead.
-// A cache with the wrong canonical hash is rejected.
+// Resume from the private metadata cache when available. Older jobs may have
+// removed it and need peer discovery from the original magnet instead.
 func loadSpec(jobDir string, j jobs.Job) (*torrent.TorrentSpec, error) {
 	root, err := os.OpenRoot(jobDir)
 	if err != nil {
@@ -886,21 +889,6 @@ func loadSpec(jobDir string, j jobs.Job) (*torrent.TorrentSpec, error) {
 		return nil, errors.New("cached metadata hash mismatch")
 	}
 	return torrent.TorrentSpecFromMetaInfoErr(mi)
-}
-
-// Remove only known metadata files under the validated job root, never payloads.
-func removeTorrentMetadata(jobDir string) error {
-	root, err := os.OpenRoot(jobDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	for _, name := range []string{"uploaded.torrent", "metadata.torrent", "metadata.tmp"} {
-		if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
 }
 
 func persistMetadata(jobDir string, mi *metainfo.MetaInfo) error {

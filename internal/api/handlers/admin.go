@@ -63,17 +63,80 @@ func authorizeAdmin(ctx context.Context, queries adminUserLookup) int {
 	return http.StatusOK
 }
 
+type adminResponse struct {
+	UpdatedAt        string                 `json:"updatedAt"`
+	DiskAvailable    bool                   `json:"diskAvailable"`
+	DiskFree         uint64                 `json:"diskFree"`
+	DiskTotal        uint64                 `json:"diskTotal"`
+	QueueAvailable   bool                   `json:"queueAvailable"`
+	BudgetBytes      int64                  `json:"budgetBytes"`
+	ReservedBytes    int64                  `json:"reservedBytes"`
+	Throughput       float64                `json:"throughput"`
+	Stages           []adminStageResponse   `json:"stages"`
+	Tasks            []adminTaskResponse    `json:"tasks"`
+	MetricsAvailable bool                   `json:"metricsAvailable"`
+	Outcomes         []adminOutcomeResponse `json:"outcomes"`
+}
+
+type adminStageResponse struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+type adminTaskResponse struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Status    string  `json:"status"`
+	Size      int64   `json:"size"`
+	Reserved  int64   `json:"reserved"`
+	Completed int64   `json:"completed"`
+	Speed     float64 `json:"speed"`
+}
+
+type adminOutcomeResponse struct {
+	Status string `json:"status"`
+	Jobs   int64  `json:"jobs"`
+	Bytes  int64  `json:"bytes"`
+}
+
+func jsonSpeed(speed float64) float64 {
+	if speed <= 0 || math.IsNaN(speed) || math.IsInf(speed, 0) {
+		return 0
+	}
+	return speed
+}
+
+func adminView(data components.AdminDashboardData) adminResponse {
+	result := adminResponse{
+		UpdatedAt: data.UpdatedAt, DiskAvailable: data.DiskAvailable, DiskFree: data.DiskFree, DiskTotal: data.DiskTotal,
+		QueueAvailable: data.QueueAvailable, BudgetBytes: data.BudgetBytes, ReservedBytes: data.ReservedBytes, Throughput: jsonSpeed(data.Throughput),
+		MetricsAvailable: data.MetricsAvailable, Stages: make([]adminStageResponse, 0, len(data.Stages)),
+		Tasks: make([]adminTaskResponse, 0, len(data.Tasks)), Outcomes: make([]adminOutcomeResponse, 0, len(data.Outcomes)),
+	}
+	for _, stage := range data.Stages {
+		result.Stages = append(result.Stages, adminStageResponse{Name: stage.Name, Count: stage.Count})
+	}
+	for _, task := range data.Tasks {
+		result.Tasks = append(result.Tasks, adminTaskResponse{ID: task.ID, Name: task.Name, Status: task.Status, Size: task.Size, Reserved: task.Reserved, Completed: task.Completed, Speed: jsonSpeed(task.Speed)})
+	}
+	for _, outcome := range data.Outcomes {
+		result.Outcomes = append(result.Outcomes, adminOutcomeResponse{Status: outcome.Status, Jobs: outcome.Jobs, Bytes: outcome.Bytes})
+	}
+	return result
+}
+
 // Dashboard serves GET /admin. All sensitive reads happen after authorization.
 // Refresh is a normal navigation, so no full-page HTMX polling is required.
 func (h *AdminHandler) Dashboard(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	w.Header().Set("Cache-Control", "no-store")
 	if status := authorizeAdmin(r.Context(), h.queries); status != http.StatusOK {
-		http.Error(w, http.StatusText(status), status)
+		sendError(w, r, http.StatusText(status), status)
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		sendError(w, r, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	data := components.AdminDashboardData{UpdatedAt: time.Now().UTC().Format("2006-01-02 15:04:05 UTC")}
@@ -124,6 +187,10 @@ func (h *AdminHandler) Dashboard(w http.ResponseWriter, r *http.Request) {
 			}
 			sort.Slice(data.Outcomes, func(i, j int) bool { return data.Outcomes[i].Status < data.Outcomes[j].Status })
 		}
+	}
+	if WantsJSON(r) {
+		sendResponse(w, http.StatusOK, adminView(data))
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := layouts.SettingsPage("Capacity dashboard", true, components.AdminDashboard(data)).Render(r.Context(), w); err != nil {

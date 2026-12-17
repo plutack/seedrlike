@@ -249,7 +249,7 @@ func TestEmbeddedMigrationsGooseProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantCount = 6
+	const wantCount = 7
 	if len(files) != wantCount {
 		t.Fatalf("embedded SQL files = %d, want %d", len(files), wantCount)
 	}

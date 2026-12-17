@@ -6,8 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/gorilla/mux"
-	"github.com/plutack/go-gofile/api"
 	"github.com/plutack/go-gofile/model"
 	"github.com/plutack/seedrlike/internal/auth"
 	"github.com/plutack/seedrlike/internal/core/upload"
@@ -18,8 +16,11 @@ import (
 
 func GetTorrentsFromDB(queries *database.Queries, rootFolderID string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		folderID := vars["ID"]
+		varyAccept(w)
+		if WantsJSON(r) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
+		folderID := r.PathValue("ID")
 
 		userID, _ := r.Context().Value(UserIDKey).(string)
 		var userIDParam sql.NullString
@@ -36,20 +37,24 @@ func GetTorrentsFromDB(queries *database.Queries, rootFolderID string) http.Hand
 		}
 		options, err := components.ParseLibraryOptions(r.URL.Query())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			sendError(w, r, err.Error(), http.StatusBadRequest)
 			return
 		}
 		r = r.WithContext(components.WithLibraryOptions(r.Context(), options))
-		if options.Query == "" && folderID != rootFolderID && folderID != upload.RootFolderPlaceholder {
+		folderName := ""
+		if parentFolderID == upload.RootFolderPlaceholder {
+			folderName = "Home"
+		} else if options.Query == "" {
 			folder, folderErr := queries.GetFolderByID(r.Context(), folderID)
 			if folderErr == sql.ErrNoRows || (folderErr == nil && folder.UserID.Valid && folder.UserID.String != userID) {
-				http.Error(w, "Folder not found", http.StatusNotFound)
+				sendError(w, r, "Folder not found", http.StatusNotFound)
 				return
 			}
 			if folderErr != nil {
-				http.Error(w, "Failed to fetch folder", http.StatusInternalServerError)
+				sendError(w, r, "Failed to fetch folder", http.StatusInternalServerError)
 				return
 			}
+			folderName = folder.Name
 		}
 		torrents, err := queries.GetLibraryContents(r.Context(), database.LibraryParams{
 			ParentFolderID: parentFolderID, FolderID: parentFolderID, UserID: userIDParam,
@@ -65,6 +70,10 @@ func GetTorrentsFromDB(queries *database.Queries, rootFolderID string) http.Hand
 
 		if err != nil {
 			slog.Error("Library request failed", "operation", "list_library", "reason", "database_query_failed", "error_type", fmt.Sprintf("%T", err))
+			if WantsJSON(r) {
+				sendResponse(w, http.StatusInternalServerError, errorResponse{"Unable to load library contents"})
+				return
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			if isHTMX {
 				components.DownloadList(true, nil, folderID, userID != "").Render(r.Context(), w)
@@ -74,6 +83,10 @@ func GetTorrentsFromDB(queries *database.Queries, rootFolderID string) http.Hand
 			return
 		}
 
+		if WantsJSON(r) {
+			sendLibrary(w, r, torrents, parentFolderID, folderName, options)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		if isHTMX {
 			components.DownloadList(false, torrents, folderID, userID != "").Render(r.Context(), w)
@@ -85,6 +98,10 @@ func GetTorrentsFromDB(queries *database.Queries, rootFolderID string) http.Hand
 
 func GetTorrentsFromDBHomepage(queries *database.Queries, rootFolderID string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		varyAccept(w)
+		if WantsJSON(r) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		userID, _ := r.Context().Value(UserIDKey).(string)
 		var userIDParam sql.NullString
 		if userID != "" {
@@ -94,7 +111,7 @@ func GetTorrentsFromDBHomepage(queries *database.Queries, rootFolderID string) h
 		folderID := upload.RootFolderPlaceholder
 		options, err := components.ParseLibraryOptions(r.URL.Query())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			sendError(w, r, err.Error(), http.StatusBadRequest)
 			return
 		}
 		r = r.WithContext(components.WithLibraryOptions(r.Context(), options))
@@ -104,6 +121,10 @@ func GetTorrentsFromDBHomepage(queries *database.Queries, rootFolderID string) h
 		})
 		if err != nil {
 			slog.Error("Library request failed", "operation", "list_library", "reason", "database_query_failed", "error_type", fmt.Sprintf("%T", err))
+			if WantsJSON(r) {
+				sendResponse(w, http.StatusInternalServerError, errorResponse{"Unable to load library contents"})
+				return
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			if r.Header.Get("HX-Request") == "true" {
 				components.DownloadList(true, nil, rootFolderID, userID != "").Render(r.Context(), w)
@@ -113,6 +134,10 @@ func GetTorrentsFromDBHomepage(queries *database.Queries, rootFolderID string) h
 			return
 		}
 
+		if WantsJSON(r) {
+			sendLibrary(w, r, torrents, folderID, "Home", options)
+			return
+		}
 		if r.Header.Get("HX-Request") == "true" {
 			components.DownloadList(false, torrents, rootFolderID, userID != "").Render(r.Context(), w)
 			return
@@ -123,55 +148,61 @@ func GetTorrentsFromDBHomepage(queries *database.Queries, rootFolderID string) h
 	}
 }
 
-func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *sql.DB) http.HandlerFunc {
+func DeleteContentFromDB(queries *database.Queries, gofileClient contentDeleter, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		varyAccept(w)
+		if WantsJSON(r) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		userID, _ := r.Context().Value(UserIDKey).(string)
-		vars := mux.Vars(r)
-		contentID := vars["ID"]
+		contentID := r.PathValue("ID")
 		q := r.URL.Query()
 		contentType := q.Get("type")
 		if userID == "" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			sendError(w, r, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 		if contentType != "file" && contentType != "folder" {
-			http.Error(w, "Invalid content type", http.StatusBadRequest)
+			sendError(w, r, "Invalid content type", http.StatusBadRequest)
 			return
 		}
 		if contentID == upload.RootFolderPlaceholder {
-			http.Error(w, "Cannot delete the library root", http.StatusForbidden)
+			sendError(w, r, "Cannot delete the library root", http.StatusForbidden)
 			return
 		}
 		user, err := queries.GetUserByID(r.Context(), userID)
 		if err != nil {
-			http.Error(w, "Failed to resolve user", http.StatusInternalServerError)
+			sendError(w, r, "Failed to resolve user", http.StatusInternalServerError)
 			return
 		}
 		owner, err := queries.GetLibraryContentOwner(r.Context(), contentID, contentType)
 		if err == sql.ErrNoRows {
-			http.Error(w, "Content not found", http.StatusNotFound)
+			sendError(w, r, "Content not found", http.StatusNotFound)
 			return
 		}
 		if err != nil {
-			http.Error(w, "Failed to resolve content owner", http.StatusInternalServerError)
+			sendError(w, r, "Failed to resolve content owner", http.StatusInternalServerError)
 			return
 		}
 		if !auth.IsAdmin(user.Username) {
 			if !owner.Valid || owner.String != userID {
-				http.Error(w, "Forbidden", http.StatusForbidden)
+				sendError(w, r, "Forbidden", http.StatusForbidden)
 				return
 			}
 			if contentType == "folder" {
 				owned, err := queries.LibrarySubtreeOwned(r.Context(), contentID, userID)
 				if err != nil {
-					http.Error(w, "Failed to verify folder ownership", http.StatusInternalServerError)
+					sendError(w, r, "Failed to verify folder ownership", http.StatusInternalServerError)
 					return
 				}
 				if !owned {
-					http.Error(w, "Folder contains content owned by another user", http.StatusForbidden)
+					sendError(w, r, "Folder contains content owned by another user", http.StatusForbidden)
 					return
 				}
 			}
+		}
+		if !validateLibraryDeleteOptions(w, r) {
+			return
 		}
 		// Authorization must finish before any destructive remote request.
 		// Delete from Gofile first
@@ -184,7 +215,7 @@ func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *s
 		// Start a transaction
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
-			http.Error(w, "Failed to start transaction", http.StatusInternalServerError)
+			sendError(w, r, "Failed to start transaction", http.StatusInternalServerError)
 			return
 		}
 		defer tx.Rollback()
@@ -195,7 +226,7 @@ func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *s
 			// Get all folders to delete
 			folderIDs, err := qtx.GetFoldersToDelete(r.Context(), contentID)
 			if err != nil {
-				http.Error(w, "Failed to identify folders to delete", http.StatusInternalServerError)
+				sendError(w, r, "Failed to identify folders to delete", http.StatusInternalServerError)
 				return
 			}
 
@@ -203,7 +234,7 @@ func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *s
 			for _, folderID := range folderIDs {
 				err = qtx.DeleteFilesByFolderIDs(r.Context(), folderID)
 				if err != nil {
-					http.Error(w, "Failed to delete files", http.StatusInternalServerError)
+					sendError(w, r, "Failed to delete files", http.StatusInternalServerError)
 					return
 				}
 			}
@@ -212,19 +243,19 @@ func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *s
 			for i := len(folderIDs) - 1; i >= 0; i-- {
 				err = qtx.DeleteFolderByID(r.Context(), folderIDs[i])
 				if err != nil {
-					http.Error(w, "Failed to delete folders", http.StatusInternalServerError)
+					sendError(w, r, "Failed to delete folders", http.StatusInternalServerError)
 					return
 				}
 			}
 		} else if contentType == "file" {
 			err = qtx.DeleteFileByID(r.Context(), contentID)
 		} else {
-			http.Error(w, "Invalid content type", http.StatusBadRequest)
+			sendError(w, r, "Invalid content type", http.StatusBadRequest)
 			return
 		}
 
 		if err != nil {
-			http.Error(w, "Database deletion failed", http.StatusInternalServerError)
+			sendError(w, r, "Database deletion failed", http.StatusInternalServerError)
 			return
 		}
 
@@ -232,7 +263,7 @@ func DeleteContentFromDB(queries *database.Queries, gofileClient *api.Api, db *s
 
 		if err := tx.Commit(); err != nil {
 			slog.Error("Content deletion failed", "operation", "delete_content", "reason", "transaction_commit_failed", "error_type", fmt.Sprintf("%T", err))
-			http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
+			sendError(w, r, "Failed to commit transaction", http.StatusInternalServerError)
 			return
 		}
 
@@ -268,45 +299,52 @@ func deleteRemoteContentConfirmed(client contentDeleter, ids []string) error {
 
 func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDeleter, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		varyAccept(w)
+		if WantsJSON(r) {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		// Only authenticated users may clear stale content.
 		userID, _ := r.Context().Value(UserIDKey).(string)
 		if userID == "" {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			sendError(w, r, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 
 		// Determine whether the logged-in user is the administrator.
 		user, err := queries.GetUserByID(r.Context(), userID)
 		if err != nil {
-			http.Error(w, "Failed to resolve user", http.StatusInternalServerError)
+			sendError(w, r, "Failed to resolve user", http.StatusInternalServerError)
 			return
 		}
 		isAdmin := auth.IsAdmin(user.Username)
 
+		if !validateLibraryDeleteOptions(w, r) {
+			return
+		}
 		// Fetch stale files and folders before deletion.
 		// Admins wipe everything stale; regular users only clear their own content.
 		var staleFiles, staleFolders []string
 		if isAdmin {
 			staleFiles, err = queries.GetOldFiles(r.Context())
 			if err != nil {
-				http.Error(w, "Failed to fetch stale files", http.StatusInternalServerError)
+				sendError(w, r, "Failed to fetch stale files", http.StatusInternalServerError)
 				return
 			}
 			staleFolders, err = queries.GetOldFolders(r.Context())
 			if err != nil {
-				http.Error(w, "Failed to fetch stale folders", http.StatusInternalServerError)
+				sendError(w, r, "Failed to fetch stale folders", http.StatusInternalServerError)
 				return
 			}
 		} else {
 			userIDParam := sql.NullString{String: userID, Valid: true}
 			staleFiles, err = queries.GetOldFilesByUser(r.Context(), userIDParam)
 			if err != nil {
-				http.Error(w, "Failed to fetch stale files", http.StatusInternalServerError)
+				sendError(w, r, "Failed to fetch stale files", http.StatusInternalServerError)
 				return
 			}
 			staleFolders, err = queries.GetOldFoldersByUser(r.Context(), userIDParam)
 			if err != nil {
-				http.Error(w, "Failed to fetch stale folders", http.StatusInternalServerError)
+				sendError(w, r, "Failed to fetch stale folders", http.StatusInternalServerError)
 				return
 			}
 		}
@@ -318,7 +356,7 @@ func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDel
 			for _, id := range staleFolders {
 				owned, err := queries.LibrarySubtreeOwned(r.Context(), id, userID)
 				if err != nil {
-					http.Error(w, "Failed to verify folder ownership", http.StatusInternalServerError)
+					sendError(w, r, "Failed to verify folder ownership", http.StatusInternalServerError)
 					return
 				}
 				if owned && id != upload.RootFolderPlaceholder {
@@ -339,7 +377,7 @@ func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDel
 		// Start a transaction
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
-			http.Error(w, "Failed to start transaction", http.StatusInternalServerError)
+			sendError(w, r, "Failed to start transaction", http.StatusInternalServerError)
 			return
 		}
 		defer tx.Rollback()
@@ -358,14 +396,14 @@ func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDel
 			// Returns the folder and all its descendants in parent->child order.
 			subtree, err := qtx.GetFoldersToDelete(r.Context(), staleFolderID)
 			if err != nil {
-				http.Error(w, fmt.Sprintf("Failed to identify subtree for folder %s: %v", staleFolderID, err), http.StatusInternalServerError)
+				libraryDeleteError(w, r, "Failed to identify subtree for folder", staleFolderID, err)
 				return
 			}
 
 			// Remove the files in every folder of the subtree.
 			for _, folderID := range subtree {
 				if err := qtx.DeleteFilesByFolderIDs(r.Context(), folderID); err != nil {
-					http.Error(w, fmt.Sprintf("Failed to delete files in folder %s: %v", folderID, err), http.StatusInternalServerError)
+					libraryDeleteError(w, r, "Failed to delete files in folder", folderID, err)
 					return
 				}
 			}
@@ -377,7 +415,7 @@ func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDel
 					continue
 				}
 				if err := qtx.DeleteFolderByID(r.Context(), folderID); err != nil {
-					http.Error(w, fmt.Sprintf("Failed to delete folder %s: %v", folderID, err), http.StatusInternalServerError)
+					libraryDeleteError(w, r, "Failed to delete folder", folderID, err)
 					return
 				}
 				deleted[folderID] = true
@@ -389,14 +427,14 @@ func DeleteStaleContentFromDB(queries *database.Queries, gofileClient contentDel
 		// already gone, so deleting by ID here is a harmless no-op for them.
 		for _, fileID := range staleFiles {
 			if err := qtx.DeleteFileByID(r.Context(), fileID); err != nil {
-				http.Error(w, fmt.Sprintf("Failed to delete file %s: %v", fileID, err), http.StatusInternalServerError)
+				libraryDeleteError(w, r, "Failed to delete file", fileID, err)
 				return
 			}
 		}
 
 		// Commit the transaction
 		if err := tx.Commit(); err != nil {
-			http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
+			sendError(w, r, "Failed to commit transaction", http.StatusInternalServerError)
 			return
 		}
 

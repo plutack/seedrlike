@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/gorilla/mux"
 )
 
 type responseRecorder struct {
@@ -56,6 +55,22 @@ func (w *responseRecorder) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(struct{ io.Writer }{w}, r)
 }
 
+type routeKey struct{}
+
+// SetRoute records the registered route template, never the incoming URL.
+func SetRoute(ctx context.Context, template string) {
+	if route, _ := ctx.Value(routeKey{}).(*string); route != nil {
+		*route = template
+	}
+}
+
+func Route(template string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		SetRoute(r.Context(), template)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // HTTP logs route templates only, never request URLs, query strings, headers,
 // bodies, IP addresses, credentials, or user-provided identifiers.
 func HTTP(next http.Handler) http.Handler {
@@ -63,16 +78,14 @@ func HTTP(next http.Handler) http.Handler {
 		start := time.Now()
 		id := uuid.NewString()
 		w.Header().Set("X-Request-ID", id)
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
+		// Replace rather than trust a caller-supplied request ID, including in Laravel.
+		r = r.Clone(context.WithValue(r.Context(), requestIDKey{}, id))
+		r.Header.Set("X-Request-ID", id)
+		route := "unmatched"
+		r = r.WithContext(context.WithValue(r.Context(), routeKey{}, &route))
 		rw := &responseRecorder{ResponseWriter: w}
 		completed := false
 		defer func() {
-			route := "unmatched"
-			if matched := mux.CurrentRoute(r); matched != nil {
-				if template, err := matched.GetPathTemplate(); err == nil {
-					route = template
-				}
-			}
 			level := slog.LevelInfo
 			if route == "/health" || route == "/live" || strings.HasPrefix(route, "/assets/") {
 				level = slog.LevelDebug

@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/plutack/seedrlike/internal/core/upload"
 )
 
@@ -25,7 +24,7 @@ func TestDeleteRejectsBeforeRemoteCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodDelete, "/contents/"+tc.id+"?type="+tc.kind, nil)
 			r = r.WithContext(context.WithValue(r.Context(), UserIDKey, tc.user))
-			r = mux.SetURLVars(r, map[string]string{"ID": tc.id})
+			r.SetPathValue("ID", tc.id)
 			w := httptest.NewRecorder()
 			handler(w, r)
 			if w.Code != tc.status {

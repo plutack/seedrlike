@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 )
 
@@ -42,20 +41,19 @@ func TestConfigure(t *testing.T) {
 }
 func TestHTTPLogsRouteWithoutSensitiveURL(t *testing.T) {
 	b := capture(t, "info")
-	router := mux.NewRouter()
-	router.Use(HTTP)
-	router.HandleFunc("/settings/verify", func(w http.ResponseWriter, r *http.Request) {
+	router := http.NewServeMux()
+	router.Handle("/settings/verify", Route("/settings/verify", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if RequestID(r.Context()) == "" {
 			t.Error("missing context id")
 		}
 		w.WriteHeader(202)
 		fmt.Fprint(w, "ok")
-	})
+	})))
 	r := httptest.NewRequest("GET", "/settings/verify?token=SECRET&email=private@example.com", nil)
 	r.Header.Set("Authorization", "Bearer SECRET")
 	r.Header.Set("X-Request-ID", "SECRET")
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, r)
+	HTTP(router).ServeHTTP(w, r)
 	if w.Header().Get("X-Request-ID") == "" || w.Header().Get("X-Request-ID") == "SECRET" {
 		t.Fatal("request id not generated")
 	}
@@ -88,11 +86,8 @@ func TestHTTPPanicIsNotMisreportedAsSuccess(t *testing.T) {
 func TestHTTPMiddlewarePreservesWebsocketHijacking(t *testing.T) {
 	b := capture(t, "info")
 	done := make(chan struct{})
-	router := mux.NewRouter()
-	router.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); HTTP(next).ServeHTTP(w, r) })
-	})
-	router.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+	router := http.NewServeMux()
+	router.Handle("/ws", Route("/ws", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u := websocket.Upgrader{}
 		c, err := u.Upgrade(w, r, nil)
 		if err != nil {
@@ -101,8 +96,11 @@ func TestHTTPMiddlewarePreservesWebsocketHijacking(t *testing.T) {
 		}
 		defer c.Close()
 		_ = c.WriteMessage(websocket.TextMessage, []byte("ok"))
-	})
-	server := httptest.NewServer(router)
+	})))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		HTTP(router).ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws", nil)
 	if err != nil {

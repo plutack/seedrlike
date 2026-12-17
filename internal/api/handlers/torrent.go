@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,31 +14,70 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
-	"github.com/gorilla/mux"
 	"github.com/plutack/seedrlike/internal/core/queue"
 	"github.com/plutack/seedrlike/views/components"
 )
 
+type downloadQueue interface {
+	Add(queue.DownloadRequest) error
+	StopOwned(id, user string) error
+}
+
 type DownloadHandler struct {
-	queue     *queue.DownloadQueue
+	queue     downloadQueue
 	preview   *torrent.Client
 	previewMu sync.Mutex
 }
 
 func NewDownloadHandler(q *queue.DownloadQueue) *DownloadHandler { return &DownloadHandler{queue: q} }
 func (d *DownloadHandler) SetPreviewClient(c *torrent.Client)    { d.preview = c }
-func sendResponse(w http.ResponseWriter, code int, msg interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(msg)
-}
 func requireDownloadUser(w http.ResponseWriter, r *http.Request) string {
 	u, _ := r.Context().Value(UserIDKey).(string)
 	if u == "" {
-		http.Error(w, "Sign in to add or manage downloads.", http.StatusUnauthorized)
+		sendError(w, r, "Sign in to add or manage downloads.", http.StatusUnauthorized)
 	}
 	return u
 }
+
+type previewFile struct {
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+}
+
+type previewResponse struct {
+	Name     string        `json:"name"`
+	IsZipped bool          `json:"isZipped"`
+	Files    []previewFile `json:"files"`
+}
+
+func sendPreview(w http.ResponseWriter, name string, zipped bool, items []components.SelectableFile) {
+	files := make([]previewFile, 0, len(items))
+	for _, item := range items {
+		files = append(files, previewFile{Index: item.Index, Name: item.Name, Size: item.Size})
+	}
+	sendResponse(w, http.StatusOK, previewResponse{Name: name, IsZipped: zipped, Files: files})
+}
+
+func downloadFailure(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if WantsJSON(r) {
+		sendResponse(w, status, errorResponse{message})
+		return
+	}
+	components.DownloadFeedback(message, true).Render(r.Context(), w)
+}
+
+func queueFailure(w http.ResponseWriter, r *http.Request, err error) {
+	status := http.StatusServiceUnavailable
+	switch err.Error() {
+	case "invalid torrent file", "v2-only torrent files are not supported", "invalid magnet link", "select at least one file", "invalid file selection":
+		status = http.StatusBadRequest
+	case "torrent already active":
+		status = http.StatusConflict
+	}
+	downloadFailure(w, r, status, publicQueueError(err))
+}
+
 func publicQueueError(err error) string {
 	switch err.Error() {
 	case "invalid torrent file", "v2-only torrent files are not supported", "invalid magnet link", "select at least one file", "invalid file selection", "download queue full", "torrent already active":
@@ -71,10 +109,11 @@ func parseSelection(values []string) ([]int, error) {
 	return out, nil
 }
 func (d *DownloadHandler) CreateNewDownload(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	userID, _ := r.Context().Value(UserIDKey).(string)
 	r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", 400)
+		sendError(w, r, "Invalid form data", 400)
 		return
 	}
 	var selected []int
@@ -82,13 +121,17 @@ func (d *DownloadHandler) CreateNewDownload(w http.ResponseWriter, r *http.Reque
 	if r.FormValue("selection") == "explicit" {
 		selected, err = parseSelection(r.Form["files"])
 		if err != nil {
-			components.DownloadFeedback(err.Error(), true).Render(r.Context(), w)
+			downloadFailure(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 	err = d.queue.Add(queue.DownloadRequest{MagnetLink: strings.TrimSpace(r.FormValue("magnet-link")), IsZipped: r.FormValue("is-zipped") == "on", UserID: &userID, Selected: selected})
 	if err != nil {
-		components.DownloadFeedback(publicQueueError(err), true).Render(r.Context(), w)
+		queueFailure(w, r, err)
+		return
+	}
+	if WantsJSON(r) {
+		sendResponse(w, http.StatusAccepted, messageResponse{"Added to queue."})
 		return
 	}
 	w.Header().Set("HX-Retarget", "#download-response")
@@ -96,22 +139,32 @@ func (d *DownloadHandler) CreateNewDownload(w http.ResponseWriter, r *http.Reque
 	components.DownloadFeedback("Added to queue.", false).Render(r.Context(), w)
 }
 func (d *DownloadHandler) StopDownload(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	userID := requireDownloadUser(w, r)
 	if userID == "" {
 		return
 	}
-	if err := d.queue.StopOwned(mux.Vars(r)["ID"], userID); err != nil {
+	if err := d.queue.StopOwned(r.PathValue("ID"), userID); err != nil {
+		if WantsJSON(r) {
+			sendResponse(w, http.StatusConflict, errorResponse{"Download unavailable or cannot be stopped at this stage."})
+			return
+		}
 		sendResponse(w, http.StatusConflict, "Download unavailable or cannot be stopped at this stage.")
 		return
 	}
-	sendResponse(w, 200, "Download cancelled")
+	if WantsJSON(r) {
+		sendResponse(w, http.StatusOK, messageResponse{"Download cancelled"})
+		return
+	}
+	sendResponse(w, http.StatusOK, "Download cancelled")
 }
 
 // UploadTorrent accepts one bounded multipart file; filename and MIME type are
 // only UI hints. The bencoded content is validated again at the queue boundary.
 func (d *DownloadHandler) UploadTorrent(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	userID, _ := r.Context().Value(UserIDKey).(string)
-	fail := func(message string) { components.DownloadFeedback(message, true).Render(r.Context(), w) }
+	fail := func(message string) { downloadFailure(w, r, http.StatusBadRequest, message) }
 	r.Body = http.MaxBytesReader(w, r.Body, queue.MaxTorrentFileSize+(64<<10))
 	if err := r.ParseMultipartForm(queue.MaxTorrentFileSize + (64 << 10)); err != nil {
 		if r.MultipartForm != nil {
@@ -142,7 +195,7 @@ func (d *DownloadHandler) UploadTorrent(w http.ResponseWriter, r *http.Request) 
 	}
 	mi, _, err := queue.ParseTorrentFile(data)
 	if err != nil {
-		fail(publicQueueError(err))
+		queueFailure(w, r, err)
 		return
 	}
 	info, _ := mi.UnmarshalInfo()
@@ -152,7 +205,12 @@ func (d *DownloadHandler) UploadTorrent(w http.ResponseWriter, r *http.Request) 
 		for i, f := range files {
 			items = append(items, components.SelectableFile{Index: i, Name: f.DisplayPath(&info), Size: f.Length})
 		}
-		components.UploadedFileSelection(info.BestName(), r.FormValue("is-zipped") == "on", items).Render(r.Context(), w)
+		zipped := r.FormValue("is-zipped") == "on"
+		if WantsJSON(r) {
+			sendPreview(w, info.BestName(), zipped, items)
+			return
+		}
+		components.UploadedFileSelection(info.BestName(), zipped, items).Render(r.Context(), w)
 		return
 	}
 	var selected []int
@@ -171,7 +229,11 @@ func (d *DownloadHandler) UploadTorrent(w http.ResponseWriter, r *http.Request) 
 	}
 	err = d.queue.Add(queue.DownloadRequest{TorrentData: data, IsZipped: r.FormValue("is-zipped") == "on", UserID: &userID, Selected: selected})
 	if err != nil {
-		fail(publicQueueError(err))
+		queueFailure(w, r, err)
+		return
+	}
+	if WantsJSON(r) {
+		sendResponse(w, http.StatusAccepted, messageResponse{"Added to queue."})
 		return
 	}
 	w.Header().Set("HX-Retarget", "#torrent-upload-response")
@@ -180,24 +242,25 @@ func (d *DownloadHandler) UploadTorrent(w http.ResponseWriter, r *http.Request) 
 }
 
 func (d *DownloadHandler) Preview(w http.ResponseWriter, r *http.Request) {
+	varyAccept(w)
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid magnet", 400)
+		sendError(w, r, "Invalid magnet", 400)
 		return
 	}
 	magnet := strings.TrimSpace(r.FormValue("magnet-link"))
 	spec, err := torrent.TorrentSpecFromMagnetUri(magnet)
 	if err != nil || len(magnet) > 8192 {
-		components.DownloadFeedback("Enter a valid magnet link.", true).Render(r.Context(), w)
+		downloadFailure(w, r, http.StatusBadRequest, "Enter a valid magnet link.")
 		return
 	}
 	if d.preview == nil {
-		http.Error(w, "Metadata preview unavailable", 503)
+		sendError(w, r, "Metadata preview unavailable", 503)
 		return
 	}
 	// Limit metadata discovery concurrency and keep it separate from active torrent handles.
 	if !d.previewMu.TryLock() {
-		components.DownloadFeedback("Another file preview is loading. Try again shortly.", true).Render(r.Context(), w)
+		downloadFailure(w, r, http.StatusConflict, "Another file preview is loading. Try again shortly.")
 		return
 	}
 	defer d.previewMu.Unlock()
@@ -205,7 +268,7 @@ func (d *DownloadHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	spec.DisallowDataUpload = true
 	t, _, err := d.preview.AddTorrentSpec(spec)
 	if err != nil {
-		components.DownloadFeedback("Could not load torrent metadata.", true).Render(r.Context(), w)
+		downloadFailure(w, r, http.StatusBadGateway, "Could not load torrent metadata.")
 		return
 	}
 	defer t.Drop()
@@ -213,18 +276,23 @@ func (d *DownloadHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	select {
 	case <-ctx.Done():
-		components.DownloadFeedback("Metadata timed out. Check that this torrent has available peers.", true).Render(r.Context(), w)
+		downloadFailure(w, r, http.StatusGatewayTimeout, "Metadata timed out. Check that this torrent has available peers.")
 		return
 	case <-t.GotInfo():
 	}
 	files := t.Files()
 	if len(files) > 10000 {
-		components.DownloadFeedback("This torrent has too many files to preview.", true).Render(r.Context(), w)
+		downloadFailure(w, r, http.StatusBadRequest, "This torrent has too many files to preview.")
 		return
 	}
 	items := make([]components.SelectableFile, 0, len(files))
 	for i, f := range files {
 		items = append(items, components.SelectableFile{Index: i, Name: f.DisplayPath(), Size: f.Length()})
 	}
-	components.FileSelection(magnet, t.Name(), r.FormValue("is-zipped") == "on", items).Render(r.Context(), w)
+	zipped := r.FormValue("is-zipped") == "on"
+	if WantsJSON(r) {
+		sendPreview(w, t.Name(), zipped, items)
+		return
+	}
+	components.FileSelection(magnet, t.Name(), zipped, items).Render(r.Context(), w)
 }
